@@ -1,10 +1,48 @@
-# fem-diffusion-cuda
+# 热源放在哪一侧？｜P1 FEM · OpenMP · CUDA CG
 
-> **Why I wrote this:** My grad work started in COMSOL multiphysics simulation (PEM water
-> electrolysis), where everyone assumes element matrix assembly is expensive because element loops
-> look ugly. Before tuning anything by gut feel, I wrote a standalone 2D P1 FEM diffusion solver in C
-> and CUDA to break down every millisecond—and see where assembly, SpMV, host synchronization, and
-> preconditioning actually move the needle.
+散热板有两个对称的安装位。如果导热系数从左向右增加，把同一个热源移到右侧能降低多少峰值温升？
+我用 C 装配三角形有限元矩阵，在 GPU 上求解，再用原始矩阵独立验算。**在这个无量纲算例中，峰值从 0.07536 降到 0.01127，降低 85.0%。** 均匀材料对照组两侧均为 0.31258。
+
+![同功率热源在梯度导热板两侧的温升场和中心线剖面](docs/plate.png)
+
+[8 组实测数据](docs/plate.csv) · [热源与网格对照](scripts/plate.py) · [CUDA 迭代与验算](src/cg_cuda_dev.cu) · [失败回归](scripts/test_cg.py)
+
+### 如何判断结果能不能用
+
+- **场景对照**　单位方板四边温升固定为零。高斯热源宽度 σ = 0.055，离散总功率为 1。改变热源横坐标、材料分布和网格密度，保持其他条件不变。梯度材料取 `k(x) = 1 + 49x²`。该模型用于比较布局，未标定实际散热板温度。
+- **数值验证**　把每边单元数从 64 加密到 128，四种布局的峰值变化都小于 0.18%。8 组解的重算相对残差都小于 `1e-9`。制造解另测空间收敛阶。
+- **抓住假收敛**　[638,401 自由度的独立回归](docs/strict_800.csv)里，CG 递推残差为 `9.70e-11`，但把解代回方程得到 `2.26e-10`。我让求解器以重算值判分，拒绝这份要求 `1e-10` 精度的结果。设备端会锁住首个候选解，即使主机每 20 步才检查，单位阵也只更新一次。
+
+```bash
+make test                   # CPU, GCC + OpenMP
+make test-gpu               # CUDA + Python 3, default sm_120
+make plate                  # add NumPy + Matplotlib, writes build/plate.{csv,png}
+```
+
+### CUDA acceptance criteria
+
+The device-loop binary takes `cg_cuda_dev input.csr max_iters tol sync_every [solution.bin]`.
+Only accepted solutions write a new binary field (native FP64, interior nodes in row order).
+The CSV separates transfer, solve and CPU verification times. Solve time includes setup of the initial
+residual and periodic device status reads. Timings exclude disk I/O, assembly, context startup and allocation.
+The plate CSV records single runs on an RTX 5070 Ti Laptop GPU under WSL2, CUDA 13.5.
+
+| CSV status | Exit | Interpretation |
+| --- | --- | --- |
+| `converged` | 0 | Recomputed `‖b−Ax‖₂ / ‖b‖₂ ≤ tol`. Zero RHS uses the absolute norm and zero iterations. |
+| `max_iters` | 3 | Iteration budget exhausted above tolerance. |
+| `residual_exceeded` | 3 | Recursive test passed but independent verification failed. |
+| `breakdown` | 3 | Nonpositive curvature or invalid numerical state. |
+
+For the strict case, run `./build/fem_solver -n 800 --export build/m800.csr` followed by
+`./build/cg_cuda_dev build/m800.csr 5000 1e-10 20`. The recorded run exits 3. Floating-point
+results near tolerance can vary by compiler and hardware. `make cg-both` explicitly uses `1e-8`
+for a separate comparison of both implementations. The standalone solver still defaults to `1e-10`.
+
+## Solver design
+
+My COMSOL work on PEM water electrolysis motivated this standalone solver. I timed assembly,
+SpMV, vector operations and host synchronization separately to decide what to optimize.
 
 ![2D P1 FEM Solver: L3-Resident vs DRAM-Bound Breakdown](docs/fem_breakdown.svg)
 
@@ -22,7 +60,7 @@
 - **Two GPU CG implementations** over the exact CPU-assembled CSR (`--export`):
   - `src/spmv_cuda.cu`: `scalar` / `two_rows` / `warp` CSR SpMV kernels
   - `src/cg_cuda.cu` (v1): 3 host-synchronized dot products per iteration
-  - `src/cg_cuda_dev.cu` (v2): reductions and `alpha`/`beta` kept on device (`--sync-every 20`)
+  - `src/cg_cuda_dev.cu`: reductions and `alpha`/`beta` kept on device (positional `sync_every=20`)
 - **Verification before timing**: `make test` checks `4.00×` `O(h²)` spatial convergence on both
   uniform and graded cases and asserts `||u_omp - u_serial||_∞ < 1e-8`.
 
@@ -59,7 +97,11 @@ Effective CSR SpMV bandwidth uses compulsory traffic `(12·nnz + 16·dof)` bytes
 | Unpreconditioned CG (`--graded`) | 3,136 | 453.1 | 308.9 | `3.115e-06` |
 | **Jacobi Preconditioned CG (`--graded --precond`)** | **1,061 (2.96× fewer)** | **167.7 (2.70× faster)** | **108.9** | `3.115e-06` |
 
-## GPU Results (`RTX 5070 Ti Laptop, sm_120, CUDA 13.5`)
+## Historical GPU solve timings (`RTX 5070 Ti Laptop, sm_120, CUDA 13.5`)
+
+These measurements predate the device stop guard and independent pass/fail check.
+**2.91× refers only to the historical solve stage.** The 638k case exceeded the requested
+`1e-10` residual tolerance. The table cannot establish an equal-accuracy or end-to-end speedup.
 
 ![CG solve time: host round trips vs device-resident loop](docs/gpu_cg.svg)
 
@@ -71,8 +113,8 @@ the exact same matrix:
 | nx=400, 159k DOF | 571 / 580 | 65 ms | 147 ms (**0.44×**) | **56 ms** | **1.15×** |
 | nx=800, 638k DOF | 1098 / 1100 | 962 ms | 465 ms (2.07×) | **331 ms** | **2.91×** |
 
-Both GPU versions converge to the same solution as CPU (`sum(x) = 64844.557535290` at 159k,
-`259381.230124981` at 638k; relative residual `7.5e-11` and `2.2e-10`).
+Historical checksums were `64844.557535290` at 159k and `259381.230124981` at 638k.
+Relative residuals were `7.5e-11` and `2.2e-10`, respectively.
 
 - **Why v1 lost at 159k DOF:** One SpMV takes ~19 µs; three host-synced dot products per iteration
   accounted for ~93% of step time. Keeping `alpha`/`beta` and reductions on device flipped 0.44× to 1.15×.
@@ -89,7 +131,7 @@ Both GPU versions converge to the same solution as CPU (`sum(x) = 64844.55753529
 3. **Crossing L3 exposes the exact DRAM wall from [cuda-omp-roofline](https://github.com/cccjj55/cuda-omp-roofline):**
    CPU SpMV drops from `157.8 GB/s` (in L3) to `56.8–61.9 GB/s` (DRAM, matching CPU `axpy` `58.35 GB/s`);
    GPU SpMV saturates at `392.9 GB/s` (matching GPU copy `392.3 GB/s`).
-4. **Once SpMV hits the memory wall, only preconditioning cuts wall time further:** Jacobi PCG drops
+4. **Preconditioning reduces total SpMV calls:** Jacobi PCG drops
    a 50× conductivity-gradient solve from `453 ms → 168 ms` without touching a single kernel instruction.
 
 ## Build and run
@@ -97,6 +139,7 @@ Both GPU versions converge to the same solution as CPU (`sum(x) = 64844.55753529
 ```bash
 make build
 make test                                              # uniform + graded O(h^2) convergence checks
+mkdir -p results
 ./build/fem_solver -n 400 -r 5 --csv > results/fem_400.csv
 ./build/fem_solver -n 400 -r 3 --graded --precond      # heterogeneous diffusivity + Jacobi PCG
 make gpu-bench                                         # CUDA SpMV kernels on exported CSR

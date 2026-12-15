@@ -1,0 +1,2 @@
+file,n,nnz,iters,cg_ms,ms_per_iter,rel_residual,sum_x,sync_every,h2d_ms,d2h_ms,verify_ms,recursive_residual,tol,status
+"build/m800.csr",638401,4462417,1098,318.1111,0.289719,2.2647562763630123e-10,259381.230125,20,7.8777,2.5868,8.9644,9.7032794608688916e-11,1e-10,residual_exceeded

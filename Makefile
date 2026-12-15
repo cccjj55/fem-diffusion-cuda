@@ -29,6 +29,9 @@ clean:
 NVCC ?= nvcc
 CUDA_ARCH ?= sm_120
 HOSTCXX ?= g++
+CG_TOL ?= 1e-8
+
+.PHONY: cuda gpu-bench cg-cuda cg-both test-gpu plate
 
 cuda:
 	@mkdir -p build
@@ -49,7 +52,14 @@ cg-cuda:
 cg-both: build cg-cuda
 	./build/fem_solver -n 400 --export build/m400.csr
 	./build/fem_solver -n 800 --export build/m800.csr
-	./build/cg_cuda build/m400.csr 5000 1e-10
-	./build/cg_cuda_dev build/m400.csr 5000 1e-10 20
-	./build/cg_cuda build/m800.csr 5000 1e-10
-	./build/cg_cuda_dev build/m800.csr 5000 1e-10 20
+	./build/cg_cuda build/m400.csr 5000 $(CG_TOL)
+	./build/cg_cuda_dev build/m400.csr 5000 $(CG_TOL) 20
+	./build/cg_cuda build/m800.csr 5000 $(CG_TOL)
+	./build/cg_cuda_dev build/m800.csr 5000 $(CG_TOL) 20
+
+test-gpu: build cg-cuda
+	python3 scripts/test_cg.py
+
+plate: build cg-cuda
+	python3 scripts/plate.py
+	python3 scripts/plot_plate.py
