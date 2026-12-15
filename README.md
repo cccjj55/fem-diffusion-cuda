@@ -1,25 +1,26 @@
-# 热源放在哪一侧？｜P1 FEM · OpenMP · CUDA CG
+# 2D heat diffusion with OpenMP and CUDA
 
-散热板有两个对称的安装位。如果导热系数从左向右增加，把同一个热源移到右侧能降低多少峰值温升？
-我用 C 装配三角形有限元矩阵，在 GPU 上求解，再用原始矩阵独立验算。**在这个无量纲算例中，峰值从 0.07536 降到 0.01127，降低 85.0%。** 均匀材料对照组两侧均为 0.31258。
+A C solver assembles linear triangular finite elements and solves the resulting sparse system with conjugate gradients on the CPU or GPU. On a plate with graded conductivity, moving the same heat source from x = 0.25 to x = 0.75 reduced the simulated peak temperature rise by **85.0%**, from 0.07536 to 0.01127. The uniform plate reached 0.31258 at either position.
 
-![同功率热源在梯度导热板两侧的温升场和中心线剖面](docs/plate.png)
+![Temperature rise fields and centerline profiles for equal-power sources on opposite sides of a graded plate](docs/plate.png)
 
-[8 组实测数据](docs/plate.csv) · [热源与网格对照](scripts/plate.py) · [CUDA 迭代与验算](src/cg_cuda_dev.cu) · [失败回归](scripts/test_cg.py)
+[Eight runs](docs/plate.csv) · [Plate experiment](scripts/plate.py) · [CUDA solver](src/cg_cuda_dev.cu) · [Regression tests](scripts/test_cg.py) · [Build and run](#build-and-run)
 
-### 如何判断结果能不能用
+## Heat source placement
 
-- **场景对照**　单位方板四边温升固定为零。高斯热源宽度 σ = 0.055，离散总功率为 1。改变热源横坐标、材料分布和网格密度，保持其他条件不变。梯度材料取 `k(x) = 1 + 49x²`。该模型用于比较布局，未标定实际散热板温度。
-- **数值验证**　把每边单元数从 64 加密到 128，四种布局的峰值变化都小于 0.18%。8 组解的重算相对残差都小于 `1e-9`。制造解另测空间收敛阶。
-- **抓住假收敛**　[638,401 自由度的独立回归](docs/strict_800.csv)里，CG 递推残差为 `9.70e-11`，但把解代回方程得到 `2.26e-10`。我让求解器以重算值判分，拒绝这份要求 `1e-10` 精度的结果。设备端会锁住首个候选解，即使主机每 20 步才检查，单位阵也只更新一次。
+The dimensionless model fixes the temperature rise to zero on all four edges of a unit square. Each Gaussian heat source has width σ = 0.055 and a discrete total power of one. The comparison varies only the source position, conductivity and mesh density. The graded plate uses `k(x) = 1 + 49x²`. The values describe relative placement effects without calibration to a physical plate.
+
+Refining the mesh from 64 to 128 cells per side changed the peak by less than 0.18% in all four layouts. Recomputed relative residuals stayed below `1e-9` in all eight runs. A separate manufactured solution tests spatial convergence.
 
 ```bash
-make test                   # CPU, GCC + OpenMP
-make test-gpu               # CUDA + Python 3, default sm_120
-make plate                  # add NumPy + Matplotlib, writes build/plate.{csv,png}
+make test                   # CPU, GCC and OpenMP
+make test-gpu               # CUDA and Python 3, defaults to sm_120
+make plate                  # NumPy and Matplotlib, writes build/plate.{csv,png}
 ```
 
-### CUDA acceptance criteria
+## CUDA acceptance criteria
+
+The solver recomputes the residual with the original matrix before accepting a solution. In a [638,401-DOF regression](docs/strict_800.csv), the recursive residual reached `9.70e-11`. The recomputed result was `2.26e-10`, so the solve failed the requested `1e-10` tolerance. The device freezes the first candidate pending verification. An identity system therefore takes one update even if the host polls every 20 steps.
 
 The device-loop binary takes `cg_cuda_dev input.csr max_iters tol sync_every [solution.bin]`.
 Only accepted solutions write a new binary field (native FP64, interior nodes in row order).
@@ -41,30 +42,33 @@ for a separate comparison of both implementations. The standalone solver still d
 
 ## Solver design
 
-My COMSOL work on PEM water electrolysis motivated this standalone solver. I timed assembly,
-SpMV, vector operations and host synchronization separately to decide what to optimize.
+The solver times assembly, sparse matrix-vector multiplication (SpMV), vector operations and host synchronization separately.
 
-![2D P1 FEM Solver: L3-Resident vs DRAM-Bound Breakdown](docs/fem_breakdown.svg)
+![FEM runtime breakdown for cache-resident and DRAM-bound meshes](docs/fem_breakdown.svg)
 
-## What is inside
+### Discretization and assembly
 
-- **Unstructured CSR assembly from triangular P1 elements**: solves `-∇·(k(x)∇u) = f` on `[0,1]²`
-  (`u = 0` on `∂Ω`) for both uniform (`k=1`) and graded conductivity (`--graded`, `k(x) = 1 + 49x²`,
-  a 50× material contrast mimicking porous-layer conductivity gradients).
-- **Three CPU modes over identical CSR sparsity**:
-  - `serial` — single-threaded assembly + (P)CG (`tol = 1e-10`)
-  - `omp_atomic` — OpenMP element loop protected by `#pragma omp atomic`
-  - `omp_colored` — **8-color lock-free element batching** (zero shared vertices within any color,
-    zero atomics, bit-identical CG convergence to `< 8.6e-15` of serial)
-- **Jacobi preconditioned CG (`--precond`)**: cuts iterations by **2.96×** when conductivity varies 50×.
-- **Two GPU CG implementations** over the exact CPU-assembled CSR (`--export`):
-  - `src/spmv_cuda.cu`: `scalar` / `two_rows` / `warp` CSR SpMV kernels
-  - `src/cg_cuda.cu` (v1): 3 host-synchronized dot products per iteration
-  - `src/cg_cuda_dev.cu`: reductions and `alpha`/`beta` kept on device (positional `sync_every=20`)
-- **Verification before timing**: `make test` checks `4.00×` `O(h²)` spatial convergence on both
-  uniform and graded cases and asserts `||u_omp - u_serial||_∞ < 1e-8`.
+Linear P1 triangles discretize `-∇·(k(x)∇u) = f` on `[0,1]²` with `u = 0` on the boundary. Uniform conductivity uses `k = 1`. The `--graded` profile spans a 50× contrast, motivated by gradients in porous layers.
 
-## CPU Results (`i7-14650HX`, 6 physical cores / 12 threads, gcc 16.2.0)
+| CPU mode | Assembly on the same CSR sparsity pattern |
+| --- | --- |
+| `serial` | Single-threaded assembly and CG or PCG with default tolerance `1e-10` |
+| `omp_atomic` | OpenMP element loop with `#pragma omp atomic` updates |
+| `omp_colored` | Eight batches of elements with no shared vertices within a batch. Updates need no locks or atomics. The recorded solution differed from serial by less than `8.6e-15`. |
+
+Jacobi preconditioning (`--precond`) reduced the graded case from 3,136 iterations to 1,061. The CPU test checks a 4.00× error reduction under refinement, consistent with second-order convergence for both materials, and requires `||u_omp - u_serial||_∞ < 1e-8`.
+
+### CUDA kernels
+
+Both GPU solvers consume the same CPU-assembled CSR matrix via `--export`.
+
+| Implementation | Operation |
+| --- | --- |
+| [SpMV](src/spmv_cuda.cu) | Scalar, two-row and warp CSR kernels (`scalar`, `two_rows`, `warp`) |
+| [Host loop](src/cg_cuda.cu) | Three host-synchronized dot products per iteration |
+| [Device loop](src/cg_cuda_dev.cu) | Device-side reductions, `alpha` and `beta` with a configurable polling interval (`sync_every=20`) |
+
+## CPU results (`i7-14650HX`, 6 physical cores / 12 threads, gcc 16.2.0)
 
 Effective CSR SpMV bandwidth uses compulsory traffic `(12·nnz + 16·dof)` bytes per iteration.
 
@@ -90,7 +94,7 @@ Effective CSR SpMV bandwidth uses compulsory traffic `(12·nnz + 16·dof)` bytes
 | `omp_atomic` | 12 | 1.475 | 3.21× | 20.05 | 1.148 | 0.306 | 61.0 GB/s |
 | `omp_colored` | 12 | **1.452** | **3.26×** | **15.92 (4.18×)** | **1.132** | **0.303** | **61.9 GB/s** |
 
-### 3. When material conductivity varies 50× (`k(x) = 1 + 49x²`, `nx = 400`, 12 threads)
+### 3. Graded conductivity (`k(x) = 1 + 49x²`, `nx = 400`, 12 threads)
 
 | solver | iterations | total (ms) | SpMV (ms) | L2 error |
 | --- | --- | --- | --- | --- |
@@ -103,10 +107,10 @@ These measurements predate the device stop guard and independent pass/fail check
 **2.91× refers only to the historical solve stage.** The 638k case exceeded the requested
 `1e-10` residual tolerance. The table cannot establish an equal-accuracy or end-to-end speedup.
 
-![CG solve time: host round trips vs device-resident loop](docs/gpu_cg.svg)
+![CG solve times for host synchronization and the device loop](docs/gpu_cg.svg)
 
 `fem_solver -n <nx> --export build/m<nx>.csr` writes the assembled CSR, and both GPU CG binaries solve
-the exact same matrix:
+the same matrix.
 
 | case | iters | CPU 12 threads | GPU v1 (`cg_cuda`, host syncs) | GPU v2 (`cg_cuda_dev`, device loop) | v2 vs CPU |
 | --- | --- | --- | --- | --- | --- |
@@ -116,23 +120,23 @@ the exact same matrix:
 Historical checksums were `64844.557535290` at 159k and `259381.230124981` at 638k.
 Relative residuals were `7.5e-11` and `2.2e-10`, respectively.
 
-- **Why v1 lost at 159k DOF:** One SpMV takes ~19 µs; three host-synced dot products per iteration
-  accounted for ~93% of step time. Keeping `alpha`/`beta` and reductions on device flipped 0.44× to 1.15×.
-- **How often to check convergence (`sync_every`):** Checking every iteration takes 77 ms (`571` iters);
-  every 20 takes **56 ms (`580` iters)**; every 50 overshoots to 600 iters (65 ms).
-- **Burst vs sustained laptop GPU bandwidth:** SpMV runs at **392.9 GB/s** (matching measured device
-  copy bandwidth 392.3 GB/s) over 30 reps, `354.4 GB/s` over 1,098 reps, and **`192.8 GB/s`** over 3,000 reps.
+### Synchronization and bandwidth
 
-## Four takeaways for CAE engineering
+At 159k DOF, each SpMV took about 19 µs. The three host-synchronized dot products accounted for about 93% of each iteration. Keeping the reductions and scalars on the GPU improved the ratio to the CPU solve from 0.44× to 1.15×.
 
-1. **Measure before optimizing assembly:** At `nx=800` (12 threads), assembly is **1.1%** (`15.9 ms`)
-   while SpMV (`77.9%`) + vector ops (`20.9%`) consume **98.8%**.
-2. **8-color batching beats `#pragma omp atomic` by 21%–25% on assembly** with identical solver convergence.
-3. **Crossing L3 exposes the exact DRAM wall from [cuda-omp-roofline](https://github.com/cccjj55/cuda-omp-roofline):**
-   CPU SpMV drops from `157.8 GB/s` (in L3) to `56.8–61.9 GB/s` (DRAM, matching CPU `axpy` `58.35 GB/s`);
-   GPU SpMV saturates at `392.9 GB/s` (matching GPU copy `392.3 GB/s`).
-4. **Preconditioning reduces total SpMV calls:** Jacobi PCG drops
-   a 50× conductivity-gradient solve from `453 ms → 168 ms` without touching a single kernel instruction.
+| Host polling interval | Iterations | Solve time |
+| ---: | ---: | ---: |
+| 1 | 571 | 77 ms |
+| 20 | 580 | 56 ms |
+| 50 | 600 | 65 ms |
+
+GPU SpMV reached 392.9 GB/s over 30 repetitions, close to the measured copy bandwidth of 392.3 GB/s. Sustained throughput fell to 354.4 GB/s over 1,098 repetitions and 192.8 GB/s over 3,000 repetitions.
+
+## CPU runtime breakdown
+
+At `nx=800` with 12 threads, assembly took 15.9 ms (1.1%). SpMV and vector operations together accounted for 98.8% of total time (77.9% and 20.9%). Eight-color assembly cut assembly time by 21–25% compared with atomic updates and preserved solver convergence. For graded conductivity, Jacobi preconditioning cut the total from 453 ms to 168 ms by reducing the number of SpMV calls.
+
+CPU SpMV bandwidth fell from 157.8 GB/s with a cache-resident matrix to 56.8–61.9 GB/s beyond L3. The [AXPY benchmark](https://github.com/cccjj55/cuda-omp-roofline) measured 58.35 GB/s on the same CPU.
 
 ## Build and run
 
